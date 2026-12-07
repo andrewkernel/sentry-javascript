@@ -22,11 +22,17 @@ export type AsyncHandler<T extends Handler> = (
   context: Parameters<T>[1],
 ) => Promise<NonNullable<Parameters<Parameters<T>[2]>[1]>>;
 
-export interface WrapperOptions {
+export interface WrapperOptions<TEvent = unknown> {
   flushTimeout: number;
   callbackWaitsForEmptyEventLoop: boolean;
   captureTimeoutWarning: boolean;
   timeoutWarningLimit: number;
+  /**
+   * Synchronously returns the trigger's remaining time in milliseconds for this invocation.
+   * A shorter trigger deadline takes precedence over Lambda's remaining time.
+   * Return `undefined` to use Lambda's remaining time. Invalid values and thrown errors also fall back to Lambda.
+   */
+  getTimeoutWarningRemainingTime?: (event: TEvent, context: Context) => number | undefined;
   /**
    * Capture all errors when `Promise.allSettled` is returned by the handler
    * The {@link wrapHandler} will not fail the lambda even if there are errors
@@ -94,9 +100,28 @@ function enhanceScopeWithEnvironmentData(scope: Scope, context: Context, startTi
   });
 }
 
-function setupTimeoutWarning(context: Context, options: WrapperOptions): NodeJS.Timeout | undefined {
-  // In seconds. You cannot go any more granular than this in AWS Lambda.
-  const configuredTimeout = Math.ceil(tryGetRemainingTimeInMillis(context) / 1000);
+function setupTimeoutWarning<TEvent>(
+  event: TEvent,
+  context: Context,
+  options: WrapperOptions<TEvent>,
+): NodeJS.Timeout | undefined {
+  if (!options.captureTimeoutWarning) {
+    return undefined;
+  }
+
+  let triggerRemainingTime: number | undefined;
+  try {
+    triggerRemainingTime = options.getTimeoutWarningRemainingTime?.(event, context);
+  } catch (error) {
+    DEBUG_BUILD && debug.warn('Failed to get the trigger timeout for the Lambda warning', error);
+  }
+
+  const lambdaRemainingTime = tryGetRemainingTimeInMillis(context);
+  const remainingTime =
+    typeof triggerRemainingTime === 'number' && Number.isFinite(triggerRemainingTime) && triggerRemainingTime >= 0
+      ? Math.min(lambdaRemainingTime, triggerRemainingTime)
+      : lambdaRemainingTime;
+  const configuredTimeout = Math.ceil(remainingTime / 1000);
   const configuredTimeoutMinutes = Math.floor(configuredTimeout / 60);
   const configuredTimeoutSeconds = configuredTimeout % 60;
 
@@ -105,19 +130,16 @@ function setupTimeoutWarning(context: Context, options: WrapperOptions): NodeJS.
       ? `${configuredTimeoutMinutes}m${configuredTimeoutSeconds}s`
       : `${configuredTimeoutSeconds}s`;
 
-  if (options.captureTimeoutWarning) {
-    const timeoutWarningDelay = tryGetRemainingTimeInMillis(context) - options.timeoutWarningLimit;
-
-    // oxlint-disable-next-line sdk/require-timer-unref -- cleared once the handler settles, so it never outlives the invocation
-    return setTimeout(() => {
+  // oxlint-disable-next-line sdk/require-timer-unref -- cleared once the handler settles, so it never outlives the invocation
+  return setTimeout(
+    () => {
       withScope(scope => {
         scope.setTag('timeout', humanReadableTimeout);
         captureMessage(`Possible function timeout: ${context.functionName}`, 'warning');
       });
-    }, timeoutWarningDelay);
-  }
-
-  return undefined;
+    },
+    Math.max(0, remainingTime - options.timeoutWarningLimit),
+  );
 }
 
 export const AWS_HANDLER_HIGHWATERMARK_SYMBOL = Symbol.for('aws.lambda.runtime.handler.streaming.highWaterMark');
@@ -132,12 +154,12 @@ export function isStreamingHandler(handler: Handler | StreamifyHandler): handler
 
 export function wrapHandler<TEvent, TResult>(
   handler: Handler<TEvent, TResult>,
-  wrapOptions?: Partial<WrapperOptions>,
+  wrapOptions?: Partial<WrapperOptions<TEvent>>,
 ): Handler<TEvent, TResult>;
 
 export function wrapHandler<TEvent, TResult>(
   handler: StreamifyHandler<TEvent, TResult>,
-  wrapOptions?: Partial<WrapperOptions>,
+  wrapOptions?: Partial<WrapperOptions<TEvent>>,
 ): StreamifyHandler<TEvent, TResult>;
 
 /**
@@ -149,11 +171,11 @@ export function wrapHandler<TEvent, TResult>(
  */
 export function wrapHandler<TEvent, TResult>(
   handler: Handler<TEvent, TResult> | StreamifyHandler<TEvent, TResult>,
-  wrapOptions: Partial<WrapperOptions> = {},
+  wrapOptions: Partial<WrapperOptions<TEvent>> = {},
 ): Handler<TEvent, TResult> | StreamifyHandler<TEvent, TResult> {
   const START_TIME = performance.now();
 
-  const options: WrapperOptions = {
+  const options: WrapperOptions<TEvent> = {
     flushTimeout: 2000,
     callbackWaitsForEmptyEventLoop: false,
     captureTimeoutWarning: true,
@@ -201,7 +223,7 @@ export function wrapHandler<TEvent, TResult>(
     context.callbackWaitsForEmptyEventLoop = options.callbackWaitsForEmptyEventLoop;
 
     async function processResult(): Promise<TResult> {
-      const timeoutWarningTimer = setupTimeoutWarning(context, options);
+      const timeoutWarningTimer = setupTimeoutWarning(event, context, options);
       const scope = getCurrentScope();
 
       let rv: TResult;
@@ -239,7 +261,7 @@ export function wrapHandler<TEvent, TResult>(
 
 function wrapStreamingHandler<TEvent, TResult>(
   handler: StreamifyHandler<TEvent, TResult>,
-  options: WrapperOptions,
+  options: WrapperOptions<TEvent>,
   startTime: number,
 ): StreamifyHandler<TEvent, TResult> {
   const wrappedHandler = async (
@@ -255,7 +277,7 @@ function wrapStreamingHandler<TEvent, TResult>(
     context.callbackWaitsForEmptyEventLoop = options.callbackWaitsForEmptyEventLoop;
 
     async function processStreamingResult(): Promise<TResult> {
-      const timeoutWarningTimer = setupTimeoutWarning(context, options);
+      const timeoutWarningTimer = setupTimeoutWarning(event, context, options);
       const scope = getCurrentScope();
 
       try {

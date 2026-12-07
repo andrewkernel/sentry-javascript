@@ -1,5 +1,5 @@
 import type { Event } from '@sentry/core';
-import type { Callback, Handler } from 'aws-lambda';
+import type { Callback, Handler, StreamifyHandler } from 'aws-lambda';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { init } from '../src/init';
 import { AWS_HANDLER_STREAMING_RESPONSE, AWS_HANDLER_STREAMING_SYMBOL, wrapHandler } from '../src/sdk';
@@ -132,14 +132,17 @@ describe('AWSLambda', () => {
           callback(null, 42);
         }, DEFAULT_EXECUTION_TIME);
       };
+      const getTimeoutWarningRemainingTime = vi.fn();
       const wrappedHandler = wrapHandler(handler, {
         captureTimeoutWarning: false,
+        getTimeoutWarningRemainingTime,
       });
       await wrappedHandler(fakeEvent, fakeContext, fakeCallback);
 
       expect(mockWithScope).not.toBeCalled();
       expect(mockCaptureMessage).not.toBeCalled();
       expect(mockScope.setTag).not.toBeCalledWith('timeout', '1s');
+      expect(getTimeoutWarningRemainingTime).not.toHaveBeenCalled();
     });
 
     test('captureTimeoutWarning with configured timeoutWarningLimit', async () => {
@@ -170,6 +173,104 @@ describe('AWSLambda', () => {
 
       expect(mockCaptureMessage).toBeCalled();
       expect(mockScope.setTag).toBeCalledWith('timeout', '1m40s');
+    });
+
+    test.each([
+      { trigger: 'gateway', cap: 2000, expectedTimeout: 2000 },
+      { trigger: 'direct', cap: undefined, expectedTimeout: 10000 },
+      { trigger: 'longer deadline', cap: 20000, expectedTimeout: 10000 },
+      { trigger: 'invalid deadline', cap: Number.NaN, expectedTimeout: 10000 },
+    ])('uses the effective timeout for a $trigger invocation', async ({ trigger, cap, expectedTimeout }) => {
+      vi.useFakeTimers();
+      try {
+        const warningDelay = expectedTimeout - 500;
+        const handler: Handler<{ trigger: string }, number> = async () => {
+          await new Promise(resolve => setTimeout(resolve, warningDelay + 1));
+          return 42;
+        };
+        const context = { ...fakeContext, getRemainingTimeInMillis: () => 10000 };
+        const getTimeoutWarningRemainingTime = vi.fn((event: { trigger: string }) =>
+          event.trigger === trigger ? cap : undefined,
+        );
+        const wrappedHandler = wrapHandler(handler, { getTimeoutWarningRemainingTime });
+        const result = wrappedHandler({ trigger }, context, fakeCallback);
+
+        await vi.advanceTimersByTimeAsync(warningDelay - 1);
+        expect(mockCaptureMessage).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockCaptureMessage).toHaveBeenCalledOnce();
+        expect(mockScope.setTag).toHaveBeenCalledWith('timeout', `${expectedTimeout / 1000}s`);
+        expect(getTimeoutWarningRemainingTime).toHaveBeenCalledWith({ trigger }, context);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(result).resolves.toBe(42);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('keeps the Lambda timeout when the trigger deadline callback throws', async () => {
+      vi.useFakeTimers();
+      try {
+        const handler: Handler = async () => {
+          await new Promise(resolve => setTimeout(resolve, 1600));
+          return 42;
+        };
+        const wrappedHandler = wrapHandler(handler, {
+          getTimeoutWarningRemainingTime: () => {
+            throw new Error('could not determine trigger deadline');
+          },
+        });
+        const context = { ...fakeContext, getRemainingTimeInMillis: () => 2000 };
+        const result = wrappedHandler(fakeEvent, context, fakeCallback);
+
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(mockCaptureMessage).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockCaptureMessage).toHaveBeenCalledOnce();
+        expect(mockScope.setTag).toHaveBeenCalledWith('timeout', '2s');
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(result).resolves.toBe(42);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('uses each invocation deadline and accounts for time spent resolving it', async () => {
+      vi.useFakeTimers();
+      try {
+        const handler: Handler<{ trigger: string }, number> = async () => {
+          await new Promise(resolve => setTimeout(resolve, 1300));
+          return 42;
+        };
+        const wrappedHandler = wrapHandler(handler, {
+          getTimeoutWarningRemainingTime: event => {
+            vi.setSystemTime(Date.now() + 250);
+            return event.trigger === 'gateway' ? 1000 : undefined;
+          },
+        });
+        const makeContext = () => {
+          const deadline = Date.now() + 2000;
+          return { ...fakeContext, getRemainingTimeInMillis: () => deadline - Date.now() };
+        };
+
+        const gateway = wrappedHandler({ trigger: 'gateway' }, makeContext(), fakeCallback);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(mockCaptureMessage).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockCaptureMessage).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(800);
+        await expect(gateway).resolves.toBe(42);
+
+        const direct = wrappedHandler({ trigger: 'direct' }, makeContext(), fakeCallback);
+        await vi.advanceTimersByTimeAsync(1249);
+        expect(mockCaptureMessage).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockCaptureMessage).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(50);
+        await expect(direct).resolves.toBe(42);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     test('captureAllSettledReasons disabled (default)', async () => {
@@ -530,6 +631,33 @@ describe('AWSLambda', () => {
       expect(mockWithScope).toBeCalledTimes(1);
       expect(mockCaptureMessage).toBeCalled();
       expect(mockScope.setTag).toBeCalledWith('timeout', '1s');
+    });
+
+    test('uses a shorter warning deadline for a streaming invocation', async () => {
+      vi.useFakeTimers();
+      try {
+        const handler: StreamifyHandler<{ trigger: string }, number> = async () => {
+          await new Promise(resolve => setTimeout(resolve, 1600));
+          return 42;
+        };
+        Object.defineProperty(handler, AWS_HANDLER_STREAMING_SYMBOL, { value: AWS_HANDLER_STREAMING_RESPONSE });
+        const wrappedHandler = wrapHandler(handler, {
+          getTimeoutWarningRemainingTime: event => (event.trigger === 'gateway' ? 2000 : undefined),
+        });
+        const stream = mockResponseStream as unknown as Parameters<typeof wrappedHandler>[1];
+        const context = { ...fakeContext, getRemainingTimeInMillis: () => 10000 };
+        const result = wrappedHandler({ trigger: 'gateway' }, stream, context);
+
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(mockCaptureMessage).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockCaptureMessage).toHaveBeenCalledOnce();
+        expect(mockScope.setTag).toHaveBeenCalledWith('timeout', '2s');
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(result).resolves.toBe(42);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     test('marks streaming handler captured errors as unhandled', async () => {
