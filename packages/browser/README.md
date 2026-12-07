@@ -22,6 +22,32 @@ The official Sentry SDK for monitoring JavaScript applications in the browser.
 - [Getting started](https://docs.sentry.io/platforms/javascript/)
 - [Configuration](https://docs.sentry.io/platforms/javascript/configuration/)
 
+### Monitor a shared worker
+
+Initialize the Browser SDK once inside the shared worker script, before it handles connections from pages. The worker
+sends its own errors and unhandled rejections, so reporting can continue when one tab closes and another tab keeps the
+worker running. Bundle the worker script with your application and load it through `new SharedWorker(...)`.
+
+```js
+// shared-worker.js
+import * as Sentry from '@sentry/browser';
+
+Sentry.init({
+  dsn: 'https://<key>@o<orgId>.ingest.sentry.io/<projectId>',
+});
+
+self.addEventListener('connect', ({ ports: [port] }) => {
+  port.onmessage = ({ data }) => {
+    // Handle application messages here.
+    port.postMessage(data);
+  };
+});
+```
+
+The SDK inside the shared worker has its own scope, including tags and breadcrumbs. A page can initialize its own SDK
+independently. The `webWorkerIntegration` and `registerWebWorker` helpers are for dedicated workers. See the
+[Web Workers guide](https://docs.sentry.io/platforms/javascript/best-practices/web-workers/) for source-map setup.
+
 ## Support
 
 - [Report a bug](https://github.com/getsentry/sentry-javascript/issues/new/choose)
